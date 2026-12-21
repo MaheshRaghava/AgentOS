@@ -2,9 +2,13 @@ import json
 from typing import Optional
 
 import redis.asyncio as aioredis
+from redis.asyncio.retry import Retry
+from redis.backoff import ExponentialBackoff
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from config import settings
-from graph.models import Run, Task, TaskStatus
+from graph.models import Run, Task
 
 
 class RedisStore:
@@ -12,24 +16,41 @@ class RedisStore:
     Key schema:
         run:{run_id}           →  Run JSON (no tasks)
         run:{run_id}:tasks     →  Hash { task_id: Task JSON }
-        run:{run_id}:pubsub    →  pub/sub channel (Phase 5)
+        run:{run_id}:pubsub    →  pub/sub channel
     """
 
     def __init__(self):
         self._client: Optional[aioredis.Redis] = None
 
     async def connect(self):
-        self._client = aioredis.from_url(
+        # Already connected: do nothing (routes.py calls this on every goal)
+        if self._client is not None:
+            return
+
+        client = aioredis.from_url(
             settings.redis_url,
             encoding="utf-8",
             decode_responses=True,
+            socket_timeout=30,           # wait up to 30s for a reply
+            socket_connect_timeout=10,   # wait up to 10s to connect
+            socket_keepalive=True,       # keep idle connections alive
+            health_check_interval=30,    # check the connection every 30s
+            retry=Retry(ExponentialBackoff(cap=3, base=0.3), 4),
+            retry_on_error=[RedisConnectionError, RedisTimeoutError],
         )
-        await self._client.ping()
+        try:
+            await client.ping()
+        except Exception:
+            await client.aclose()
+            raise
+
+        self._client = client
         print("[Redis] Connected ✓")
 
     async def disconnect(self):
         if self._client:
             await self._client.aclose()
+            self._client = None
 
     @property
     def client(self) -> aioredis.Redis:
@@ -87,10 +108,14 @@ class RedisStore:
         raw_map = await self.client.hgetall(f"run:{run_id}:tasks")
         return [json.loads(v) for v in raw_map.values()]
 
-    # --- Pub/Sub (Phase 5) ---------------------------------------------
+    # --- Pub/Sub -------------------------------------------------------
 
     async def publish(self, run_id: str, event: dict) -> None:
-        await self.client.publish(f"run:{run_id}:pubsub", json.dumps(event))
+        # A missed live update must never stop a run, so errors are only printed
+        try:
+            await self.client.publish(f"run:{run_id}:pubsub", json.dumps(event))
+        except Exception as e:
+            print(f"[Redis] publish skipped: {e}")
 
     def pubsub(self):
         return self.client.pubsub()

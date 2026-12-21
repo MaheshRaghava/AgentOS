@@ -2,39 +2,28 @@
 researcher.py — Deep research agent with smart content extraction.
 
 Flow:
-  1. DETECT: If simple knowledge question → answer directly (skip all research)
-  2. Extract short focused search query from task description
-  3. Tavily search → top results with URLs sorted by score
-  4. Boost official documentation URLs based on query keywords
-  5. If official docs missing, run targeted fallback searches
-  6. RE-SORT so official docs are at the TOP before fetching
-  7. Fetch full page content from top URLs
-  8. Strip nav/ads/footer with BeautifulSoup — keep article body only
-  9. Gemini summarizes rich context with source citation instructions
-  10. Append sources directly from fetched URLs (guaranteed, no Gemini needed)
+  1. Extract short focused search query from task description
+  2. Tavily search → top results with URLs sorted by score
+  3. Boost official documentation URLs based on query keywords
+  4. If official docs missing, run targeted fallback searches
+  5. RE-SORT so official docs are at the TOP before fetching
+  6. Fetch full page content from top URLs
+  7. Strip nav/ads/footer with BeautifulSoup — keep article body only
+  8. Gemini summarizes rich context with source citation instructions
+  9. Append sources directly from fetched URLs (guaranteed, no Gemini needed)
 
+Every task is researched on the web. There is no "simple question" shortcut.
 Falls back gracefully at every step — no crash if fetch or parse fails.
 """
+from urllib.parse import urlparse
+
 from graph.models import Task
 from tools.registry import registry
 from tools.http_fetch import http_fetch
 from agents.base import BaseAgent
+from agents.freshness import add_current_year
 
 PAGE_CONTENT_LIMIT = 5000   # chars per page after cleaning
-
-# Simple knowledge questions — answer directly, no research
-SIMPLE_KNOWLEDGE_STARTERS = [
-    "what is", "who is", "explain", "define", 
-    "how does", "what are", "why does", "why is",
-    "what does", "how to", "when to", "which is"
-]
-
-SIMPLE_KNOWLEDGE_PROMPT = """Answer this question directly and accurately. 
-Be concise but informative. Use your knowledge — no need to search the web.
-
-QUESTION: {question}
-
-ANSWER:"""
 
 # Official documentation domains for boosting and fallback
 OFFICIAL_DOMAINS = {
@@ -144,6 +133,10 @@ OFFICIAL_DOMAINS = {
         "domains": ["postgresql.org"],
         "fallback_query": "PostgreSQL official documentation"
     },
+    "nginx": {
+        "domains": ["nginx.org/en/docs", "docs.nginx.com"],
+        "fallback_query": "NGINX official documentation HTTP load balancer"
+    },
 }
 
 RESEARCHER_PROMPT = """You are a research assistant. Based on the search results and page content below, write a clear and factual summary.
@@ -158,13 +151,20 @@ Instructions:
 - Be specific — include actual data points, version numbers, benchmarks, or examples from the sources.
 - Prefer information from official documentation over blogs.
 - Do NOT add a Sources section — it will be added automatically after your summary.
+- Use the newest information in the sources. Do not use your own memory for facts that change over time.
+- If sources disagree, trust the newest one and mention its date, for example "As of November 2026".
+- If the sources do not give a clear current answer, say so. Do not fill the gap from memory.
+- If the task asks for a weakness or drawback of one item, give the weakness that belongs to that item itself, based on its sources. Do not give a problem that every item in the group shares.
 
 FORMAT:
 [Your 3-4 paragraph summary only — no Sources section needed]
 """
 
-QUERY_EXTRACT_PROMPT = """Extract a short, focused 5-7 word web search query from this task description.
-Return ONLY the search query, nothing else.
+QUERY_EXTRACT_PROMPT = """Extract a short web search query (5 to 7 words) from this task description.
+Rules:
+- Use general technical words that an article on this topic would use.
+- Do not include numbers, percentages, or names from the user's own example.
+- Return ONLY the search query, nothing else.
 
 Task: {description}
 
@@ -176,16 +176,9 @@ class ResearcherAgent(BaseAgent):
     async def run(self, task: Task) -> str:
         print(f"[Researcher] Starting: {task.name}")
 
-        # Step 0 — Check if this is a simple knowledge question
-        if self._is_simple_knowledge_question(task.description):
-            print(f"[Researcher] Simple knowledge question — answering directly (no web search)")
-            prompt = SIMPLE_KNOWLEDGE_PROMPT.replace("{question}", task.description)
-            output = await self.generate_with_fallback(prompt)
-            print(f"[Researcher] Done: {task.name} ({len(output)} chars) [direct answer]")
-            return output
-
         # Step 1 — extract a clean search query
         query = await self._extract_query(task.description)
+        query = add_current_year(query, task.description)
         print(f"[Researcher] Search query: '{query}'")
 
         # Step 2 — web search
@@ -224,7 +217,7 @@ class ResearcherAgent(BaseAgent):
         sources_block = self._build_sources_block(enriched)
         if sources_block:
             output += sources_block
-            source_count = len(sources_block.split('\n')) - 1  # Subtract the header line
+            source_count = sources_block.count("\n- ")
             print(f"[Researcher] Added sources block with {source_count} sources")
 
         print(f"[Researcher] Done: {task.name} ({len(output)} chars)")
@@ -236,28 +229,40 @@ class ResearcherAgent(BaseAgent):
 
     def _build_sources_block(self, results: list[dict]) -> str:
         """
-        Build a Sources section directly from fetched result URLs.
-        Guaranteed to have real URLs — doesn't depend on Gemini formatting.
+        Build the Sources list from real URLs.
+        Prefer pages that were actually fetched/read; pad with top
+        search results if too few were read. Minimum 3 sources when available.
         """
+        MIN_SOURCES = 3
+
+        def is_read(r: dict) -> bool:
+            content = r.get("page_content") or ""
+            return len(content.strip()) > 100
+
+        read   = [r for r in results if is_read(r)]
+        unread = [r for r in results if not is_read(r)]
+
+        pad = max(0, MIN_SOURCES - len(read))
+        chosen = read + unread[:pad]
+
         lines = []
-        seen_urls = set()
-        
-        for r in results:
-            url = r.get("url", "")
-            title = r.get("title", "")
-            
-            if not url or not url.startswith("http"):
+        seen = set()
+        for r in chosen:
+            url   = r.get("url", "")
+            title = (r.get("title") or "").strip()
+
+            if not url.startswith("http") or url in seen:
                 continue
-                
-            if url in seen_urls:
+
+            # Skip GitHub repo pages (not useful as sources).
+            # Check the real host name, so docs.github.com is still allowed.
+            host = urlparse(url).netloc.lower()
+            if host in ("github.com", "www.github.com") \
+                    and "/blob/" not in url and "/wiki/" not in url:
                 continue
-            
-            # Skip GitHub repo root pages — not useful as sources
-            if "github.com" in url and "/blob/" not in url and "/wiki/" not in url:
-                continue
-            seen_urls.add(url)
-            
-            if title and len(title) > 3:
+
+            seen.add(url)
+            if len(title) > 3:
                 lines.append(f"- [{title}]({url})")
             else:
                 lines.append(f"- {url}")
@@ -266,46 +271,6 @@ class ResearcherAgent(BaseAgent):
             return ""
 
         return "\n\n**Sources:**\n" + "\n".join(lines)
-
-    # ------------------------------------------------------------------
-    # Step 0 — Detect simple knowledge questions
-    # ------------------------------------------------------------------
-
-    def _is_simple_knowledge_question(self, text: str) -> bool:
-        """
-        Detect if this is a simple knowledge question that doesn't need web search.
-        Examples: "What is Python decorator?", "Who is Elon Musk?", "Explain inheritance"
-        """
-        text_lower = text.lower().strip()
-        
-        # Remove trailing punctuation
-        text_lower = text_lower.rstrip('?.')
-
-        # Check if it starts with a simple question starter
-        starts_with_question = any(
-            text_lower.startswith(starter) for starter in SIMPLE_KNOWLEDGE_STARTERS
-        )
-
-        if not starts_with_question:
-            return False
-
-        # Check if it's short (less than 15 words)
-        word_count = len(text.split())
-        if word_count > 15:
-            return False
-
-        # Check for keywords that indicate need for current/research info
-        research_keywords = [
-            "latest", "current", "2025", "2026", "trend", "compare", 
-            "vs", "versus", "pricing", "cost", "benchmark", "top",
-            "best", "newest", "recent", "news", "update"
-        ]
-        
-        for keyword in research_keywords:
-            if keyword in text_lower:
-                return False
-
-        return True
 
     # ------------------------------------------------------------------
     # Step 1 — extract short search query
@@ -331,7 +296,7 @@ class ResearcherAgent(BaseAgent):
         return description[:60].strip()
 
     # ------------------------------------------------------------------
-    # Step 2 — boost official documentation URLs
+    # Step 3 — boost official documentation URLs
     # ------------------------------------------------------------------
 
     def _get_relevant_docs(self, query: str) -> list[tuple[str, str, str]]:
@@ -372,7 +337,7 @@ class ResearcherAgent(BaseAgent):
         return results
 
     # ------------------------------------------------------------------
-    # Step 3 — targeted fallback searches for missing official docs
+    # Step 4 — targeted fallback searches for missing official docs
     # ------------------------------------------------------------------
 
     async def _add_missing_official_docs(self, query: str, results: list[dict]) -> list[dict]:
@@ -415,7 +380,7 @@ class ResearcherAgent(BaseAgent):
         return results
 
     # ------------------------------------------------------------------
-    # Step 4 — RE-SORT: Prioritize official docs for fetching
+    # Step 5 — RE-SORT: Prioritize official docs for fetching
     # ------------------------------------------------------------------
 
     def _prioritize_official_docs_for_fetching(self, results: list[dict]) -> list[dict]:
@@ -450,7 +415,7 @@ class ResearcherAgent(BaseAgent):
         return sorted_results
 
     # ------------------------------------------------------------------
-    # Step 5 — fetch full page content
+    # Step 6 — fetch full page content
     # ------------------------------------------------------------------
 
     async def _enrich_with_page_content(self, results: list[dict]) -> list[dict]:
@@ -467,7 +432,7 @@ class ResearcherAgent(BaseAgent):
             try:
                 raw_html = await http_fetch(url, timeout=10)
                 if raw_html and len(raw_html) > 200:
-                    clean = self._extract_article_text(raw_html, url)
+                    clean = await asyncio.to_thread(self._extract_article_text, raw_html, url)
                     if clean:
                         enriched[idx]["page_content"] = clean
                         print(f"[Researcher] Extracted {len(clean)} chars from {url[:60]}")
@@ -478,7 +443,7 @@ class ResearcherAgent(BaseAgent):
         return enriched
 
     # ------------------------------------------------------------------
-    # Step 6 — BeautifulSoup article extraction
+    # Step 7 — BeautifulSoup article extraction
     # ------------------------------------------------------------------
 
     def _extract_article_text(self, html: str, url: str = "") -> str:
@@ -486,6 +451,7 @@ class ResearcherAgent(BaseAgent):
         Extract clean article body using BeautifulSoup.
         """
         try:
+            html = html[:300000]   # very large pages are slow to parse on Render's small CPU
             from bs4 import BeautifulSoup
 
             soup = BeautifulSoup(html, "html.parser")
@@ -531,7 +497,7 @@ class ResearcherAgent(BaseAgent):
             return ""
 
     # ------------------------------------------------------------------
-    # Step 7 — format for LLM prompt
+    # Step 8 — format for LLM prompt
     # ------------------------------------------------------------------
 
     def _format_enriched_results(self, results: list[dict]) -> str:

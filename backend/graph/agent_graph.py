@@ -1,18 +1,18 @@
 """
 agent_graph.py — The LangGraph StateGraph definition.
 
-This is the core of the LangGraph integration.
-It defines the graph structure: nodes (workers) + edges (dependencies)
-+ conditional routing (retry logic, failure handling).
+Nodes are workers (researcher, coder, summarizer, browser), plus a
+synthesizer node and a final_output node. A router function decides
+which node runs next, based on which tasks are ready.
 
-The graph is compiled once at startup and reused for every run.
+Routing:
+  - 1 task      : worker -> final_output -> END
+  - many tasks  : workers -> synthesizer -> END
 
-Routing logic:
-  - SIMPLE  (1 task)  : researcher → END (synthesizer skipped)
-  - MODERATE (n tasks): researchers → synthesizer → END
-  - COMPLEX  (n tasks): researchers + coder + browser → synthesizer → END
+Every task that depends on earlier tasks receives their outputs as notes.
 """
 import asyncio
+from datetime import datetime
 from typing import Callable, Awaitable
 
 from langgraph.graph import StateGraph, END
@@ -21,59 +21,69 @@ from graph.redis_store import store
 
 WorkerFn = Callable[[Task], Awaitable[str]]
 
+# Most characters taken from one earlier task when passing notes forward
+CONTEXT_CHARS_PER_TASK = 3000
+# Safety limit for one output inside the synthesizer prompt
+SYNTH_CHARS_PER_OUTPUT = 6000
+
+
 # ---------------------------------------------------------------------------
-# Helper: Inject dependency outputs into a task's description
+# Pass outputs of earlier tasks to a task that depends on them
 # ---------------------------------------------------------------------------
 
-def inject_dependency_outputs(task: Task, completed: set[str], outputs: dict[str, str]) -> Task:
+def build_task_with_context(task: Task, outputs: dict[str, str], names: dict[str, str]) -> Task:
     """
-    For summarizer and synthesizer tasks, inject the outputs of their dependencies
-    into the task description so they have actual content to work with.
+    Return a COPY of the task whose description also holds the outputs of
+    the tasks it depends on. The saved task is not changed, so a retry
+    never adds the same notes twice.
     """
-    if task.worker not in [WorkerType.SUMMARIZER, WorkerType.SYNTHESIZER]:
-        return task
-    
     if not task.dependencies:
         return task
-    
-    # Collect outputs from dependencies
-    dependency_outputs = []
+
+    parts = []
     for dep_id in task.dependencies:
-        if dep_id in outputs:
-            dependency_outputs.append(f"[Dependency: {dep_id}]\n{outputs[dep_id]}")
-        elif dep_id in completed:
-            pass
-    
-    if dependency_outputs:
-        injected_content = "\n\n--- DEPENDENCY OUTPUTS ---\n\n" + "\n\n".join(dependency_outputs)
-        injected_content += "\n\n--- ORIGINAL TASK ---\n\n"
-        task.description = injected_content + task.description
-        print(f"[AgentGraph] Injected {len(dependency_outputs)} dependency outputs into {task.worker.value} task: {task.name}")
-    
-    return task
+        text = outputs.get(dep_id)
+        if text:
+            parts.append(f"[{names.get(dep_id, dep_id)}]\n{text[:CONTEXT_CHARS_PER_TASK]}")
+
+    if not parts:
+        return task
+
+    context = "\n\n".join(parts)
+
+    if task.worker in (WorkerType.SUMMARIZER, WorkerType.SYNTHESIZER):
+        # These workers work on the notes themselves, so the notes come first
+        new_description = f"{context}\n\n--- TASK ---\n{task.description}"
+    else:
+        # Researcher and coder: the real task stays first, notes are background
+        new_description = (
+            f"{task.description}\n\n"
+            f"--- NOTES FROM EARLIER TASKS (use as background) ---\n\n{context}"
+        )
+
+    print(f"[AgentGraph] Passed {len(parts)} earlier output(s) to {task.worker.value} task: {task.name}")
+    return task.model_copy(update={"description": new_description})
 
 
 # ---------------------------------------------------------------------------
-# Node functions — each wraps one worker agent
+# Worker nodes
 # ---------------------------------------------------------------------------
 
 def make_worker_node(worker_type: WorkerType, worker_fn: WorkerFn):
     """
-    Factory that creates a LangGraph node function for a given worker type.
-    The node:
-      1. Finds all PENDING tasks assigned to this worker type
-      2. Injects dependency outputs for summarizer/synthesizer tasks
-      3. Runs them (respecting dependencies)
-      4. Returns state updates (completed/failed lists + outputs)
+    Creates a LangGraph node for one worker type. The node:
+      1. Finds all PENDING tasks of this type whose dependencies are done
+      2. Adds notes from earlier tasks to each of them
+      3. Runs them in parallel with asyncio.gather
+      4. Returns the updated state
     """
     async def node_fn(state: AgentState) -> dict:
         run_id    = state["run_id"]
         tasks     = [Task(**t) for t in state["tasks"]]
         completed = set(state["completed"])
-        failed    = set(state["failed"])
         outputs   = dict(state["outputs"])
+        names     = {t.id: t.name for t in tasks}
 
-        # Find tasks for this worker that are ready to run
         my_tasks = [
             t for t in tasks
             if t.worker == worker_type
@@ -82,19 +92,15 @@ def make_worker_node(worker_type: WorkerType, worker_fn: WorkerFn):
         ]
 
         if not my_tasks:
-            return {}  # nothing to do, pass through
+            return {}
 
         new_completed = list(state["completed"])
         new_failed    = list(state["failed"])
 
-        # Run all ready tasks for this worker in parallel
         async def run_one(task: Task):
-            from datetime import datetime
+            # The worker sees the task with notes; Redis keeps the original text
+            worker_task = build_task_with_context(task, outputs, names)
 
-            # INJECTION: For summarizer/synthesizer, inject dependency outputs
-            task = inject_dependency_outputs(task, completed, outputs)
-
-            # Mark running in Redis
             task.status     = TaskStatus.RUNNING
             task.started_at = datetime.utcnow()
             await store.save_task(run_id, task)
@@ -106,7 +112,7 @@ def make_worker_node(worker_type: WorkerType, worker_fn: WorkerFn):
             })
 
             try:
-                output = await worker_fn(task)
+                output = await worker_fn(worker_task)
 
                 task.status      = TaskStatus.DONE
                 task.output      = output
@@ -136,12 +142,12 @@ def make_worker_node(worker_type: WorkerType, worker_fn: WorkerFn):
                         "error":   str(exc),
                     })
                     return ("failed", task.id, str(exc))
-                else:
-                    # Back to PENDING for retry
-                    task.status = TaskStatus.PENDING
-                    task.error  = str(exc)
-                    await store.save_task(run_id, task)
-                    return ("retry", task.id, str(exc))
+
+                # Back to PENDING so the router runs it again
+                task.status = TaskStatus.PENDING
+                task.error  = str(exc)
+                await store.save_task(run_id, task)
+                return ("retry", task.id, str(exc))
 
         results = await asyncio.gather(*[run_one(t) for t in my_tasks])
 
@@ -152,7 +158,6 @@ def make_worker_node(worker_type: WorkerType, worker_fn: WorkerFn):
             elif status == "failed":
                 new_failed.append(task_id)
 
-        # Serialize updated tasks back to dicts
         all_tasks = await store.get_all_tasks(run_id)
         updated_task_dicts = [t.model_dump(mode="json") for t in all_tasks]
 
@@ -167,10 +172,14 @@ def make_worker_node(worker_type: WorkerType, worker_fn: WorkerFn):
     return node_fn
 
 
+# ---------------------------------------------------------------------------
+# Synthesizer node (many tasks)
+# ---------------------------------------------------------------------------
+
 def make_synthesizer_node(worker_fn: WorkerFn):
     """
-    Special node for the Synthesizer — runs last, after all workers are done.
-    Passes run_id and goal to synthesizer so MongoDB save fires correctly.
+    Runs last. Merges all outputs into the final answer and saves the run
+    to MongoDB (the synthesizer agent needs run_id and goal for that).
     """
     async def synthesizer_node(state: AgentState) -> dict:
         run_id  = state["run_id"]
@@ -181,8 +190,8 @@ def make_synthesizer_node(worker_fn: WorkerFn):
         done_outputs = []
         for task in tasks:
             if task.id in outputs and task.worker != WorkerType.SYNTHESIZER:
-                output_text = outputs[task.id]
-                done_outputs.append(f"[{task.name}]\n{output_text}")
+                text = outputs[task.id][:SYNTH_CHARS_PER_OUTPUT]
+                done_outputs.append(f"[{task.name}]\n{text}")
 
         if not done_outputs:
             return {"final_output": "No agent outputs to synthesize."}
@@ -194,23 +203,16 @@ def make_synthesizer_node(worker_fn: WorkerFn):
         )
 
         try:
-            # Import synthesizer_agent directly so we can pass run_id and goal
             from agents.synthesizer import synthesizer_agent
-            final_output = await synthesizer_agent.run(
-                synth_task,
-                run_id=run_id,
-                goal=goal,
-            )
+            final_output = await synthesizer_agent.run(synth_task, run_id=run_id, goal=goal)
         except Exception as e:
-            final_output = f"## Research Results\n\n" + "\n\n---\n\n".join(done_outputs)
+            final_output = "## Research Results\n\n" + "\n\n---\n\n".join(done_outputs)
             print(f"[Synthesizer] Failed, using raw fallback: {e}")
-            # Still save to MongoDB even on fallback
             try:
                 from db.mongo import mongo_db
                 await mongo_db.save_run_output(run_id, goal, final_output)
-                print(f"[Synthesizer] Saved to MongoDB ✓ (fallback)")
-            except Exception as save_err:
-                print(f"[Synthesizer] MongoDB save failed: {save_err}")
+            except Exception:
+                pass
 
         await store.set_final_output(run_id, final_output)
         await store.publish(run_id, {
@@ -229,10 +231,14 @@ def make_synthesizer_node(worker_fn: WorkerFn):
     return synthesizer_node
 
 
+# ---------------------------------------------------------------------------
+# Final output node (single task, no synthesizer)
+# ---------------------------------------------------------------------------
+
 def make_final_output_node():
     """
-    Terminal node for SIMPLE goals — no synthesizer needed.
-    Also saves to MongoDB so simple goal runs appear in history.
+    Terminal node for runs with one task. Publishes that task's output
+    directly and saves it to MongoDB so it appears in history.
     """
     async def final_output_node(state: AgentState) -> dict:
         run_id  = state["run_id"]
@@ -240,7 +246,6 @@ def make_final_output_node():
         goal    = state["goal"]
         tasks   = [Task(**t) for t in state["tasks"]]
 
-        # Get the single researcher output
         final_output = ""
         for task in tasks:
             if task.id in outputs:
@@ -252,11 +257,10 @@ def make_final_output_node():
 
         print(f"[FinalOutput] Publishing final output directly ({len(final_output)} chars)")
 
-        # Save to MongoDB — simple goals also need run history
         try:
             from db.mongo import mongo_db
             await mongo_db.save_run_output(run_id, goal, final_output)
-            print(f"[FinalOutput] Saved to MongoDB ✓")
+            print("[FinalOutput] Saved to MongoDB ✓")
         except Exception as e:
             print(f"[FinalOutput] MongoDB save skipped: {e}")
 
@@ -278,115 +282,69 @@ def make_final_output_node():
 
 
 # ---------------------------------------------------------------------------
-# Routing functions — LangGraph conditional edges
+# Router
 # ---------------------------------------------------------------------------
 
 def route_after_workers(state: AgentState) -> str:
     """
-    After each worker batch, decide what to do next:
-
-    - Still pending tasks that are now ready? → route to correct worker
-    - All tasks done and only 1 task existed (SIMPLE goal)? → go to final_output (skip synthesizer)
-    - All tasks done and multiple tasks existed (MODERATE/COMPLEX)? → go to synthesizer
-    - Permanent failures with nothing running? → synthesizer (partial results)
+    After each worker node, decide what runs next:
+      - a pending task is ready      → its worker
+      - all done, only 1 task        → final_output
+      - all done, many tasks         → synthesizer
+      - failures and nothing running → synthesizer (partial results)
     """
     tasks     = [Task(**t) for t in state["tasks"]]
     completed = set(state["completed"])
     failed    = set(state["failed"])
 
-    # Non-synthesizer tasks only
     worker_tasks = [t for t in tasks if t.worker != WorkerType.SYNTHESIZER]
-
-    # Check if any are still pending
-    pending = [
-        t for t in worker_tasks
-        if t.status == TaskStatus.PENDING
-    ]
+    pending = [t for t in worker_tasks if t.status == TaskStatus.PENDING]
 
     if not pending:
-        # All worker tasks are done
-        # SIMPLE goal = only 1 task → skip synthesizer, go direct to final_output
         if len(worker_tasks) == 1:
             print("[Router] Single task run — routing to final_output (skipping synthesizer)")
             return "final_output"
-
-        # MODERATE / COMPLEX = multiple tasks → synthesizer merges
         return "synthesizer"
 
-    # Find the next ready task's worker type
     for task in pending:
         if task.is_ready(completed):
             return task.worker.value
 
-    # Pending tasks exist but none are ready yet — check for unrecoverable failure
     running = [t for t in tasks if t.status == TaskStatus.RUNNING]
     if not running and failed:
         if len(worker_tasks) == 1:
             return "final_output"
         return "synthesizer"
 
-    # Default fallback
     return "synthesizer"
 
 
 # ---------------------------------------------------------------------------
-# Graph builder — call this once at startup
+# Graph builder
 # ---------------------------------------------------------------------------
 
 def build_agent_graph(workers: dict[WorkerType, WorkerFn]):
-    """
-    Build and compile the LangGraph StateGraph.
-
-    Graph structure:
-        START → researcher (entry point)
-              → [researcher | coder | summarizer | browser]  (conditional)
-              → synthesizer (MODERATE / COMPLEX goals)
-              → END
-
-              OR
-
-        START → researcher (entry point)
-              → final_output (SIMPLE goals — skips synthesizer)
-              → END
-
-    Routing is conditional — after each worker node, the router
-    checks task count and readiness to decide next step.
-    """
+    """Build and compile the LangGraph StateGraph."""
     builder = StateGraph(AgentState)
 
-    # Add a node for each worker type
     for worker_type, worker_fn in workers.items():
         if worker_type == WorkerType.SYNTHESIZER:
-            builder.add_node(
-                worker_type.value,
-                make_synthesizer_node(worker_fn)
-            )
+            builder.add_node(worker_type.value, make_synthesizer_node(worker_fn))
         else:
-            builder.add_node(
-                worker_type.value,
-                make_worker_node(worker_type, worker_fn)
-            )
+            builder.add_node(worker_type.value, make_worker_node(worker_type, worker_fn))
 
-    # Add the simple-goal terminal node (no synthesizer)
     builder.add_node("final_output", make_final_output_node())
 
-    # Entry point — always start with researcher node
     builder.set_entry_point(WorkerType.RESEARCHER.value)
 
-    # Conditional edges from each worker → next worker, synthesizer, or final_output
     worker_nodes  = [wt.value for wt in WorkerType if wt != WorkerType.SYNTHESIZER]
     possible_next = {wt.value: wt.value for wt in WorkerType}
     possible_next["synthesizer"]  = WorkerType.SYNTHESIZER.value
     possible_next["final_output"] = "final_output"
 
     for node_name in worker_nodes:
-        builder.add_conditional_edges(
-            node_name,
-            route_after_workers,
-            possible_next,
-        )
+        builder.add_conditional_edges(node_name, route_after_workers, possible_next)
 
-    # Both terminal nodes end the graph
     builder.add_edge(WorkerType.SYNTHESIZER.value, END)
     builder.add_edge("final_output", END)
 

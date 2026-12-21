@@ -39,8 +39,9 @@ DIRECT_ANSWER_PROMPT = """Answer the question directly using your knowledge.
 
 Requirements:
 - Be accurate and factual.
-- Mention uncertainty if information may have changed recently.
+- Explain the topic only. Do not say what is popular, common, or current today, and do not mention today's date or the current year.
 - Keep answers concise but informative.
+- Give every bullet its own clear label. Do not repeat a label.
 - Do not invent facts.
 
 QUESTION: {question}

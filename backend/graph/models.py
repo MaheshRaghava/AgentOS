@@ -61,7 +61,7 @@ class Run(BaseModel):
 
 
 class GoalRequest(BaseModel):
-    goal: str = Field(min_length=1, max_length=1000)
+    goal: str = Field(min_length=1, max_length=8000)
 
 
 class GoalResponse(BaseModel):

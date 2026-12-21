@@ -1,8 +1,8 @@
 from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from config import settings
-from graph.models import HealthResponse
 from api.routes import router
 from api.websocket import ws_router
 from graph.redis_store import store
@@ -15,16 +15,11 @@ app = FastAPI(
     debug=settings.debug,
 )
 
-# ---------------------------------------------------------------------------
-# CORS — allow the React dev server + production Render URLs
-# ---------------------------------------------------------------------------
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        settings.frontend_url,
-        "https://*.vercel.app",
-        "https://*.onrender.com",  # Allow all Render frontends
+        settings.frontend_url.strip().rstrip("/"),
         "http://localhost:5173",
     ],
     allow_credentials=True,
@@ -39,13 +34,22 @@ app.add_middleware(
 
 @app.on_event("startup")
 async def startup():
-    """Connect to Redis and MongoDB on startup"""
-    await store.connect()
+    """Connect to Redis and MongoDB. A failure is printed, but the server keeps running."""
+
+    # Print only the start of the Redis URL (never the password)
+    url = settings.redis_url
+    scheme = url.split("://")[0] if "://" in url else "NO SCHEME"
+    print(f"Redis URL scheme: {scheme}")
+
+    try:
+        await store.connect()
+        print("✅ Connected to Redis")
+    except Exception as e:
+        print(f"❌ Redis connection failed: {e}")
+
+    # MongoDB handles its own errors inside connect()
     await mongo_db.connect()
-    print(f"✅ Connected to Redis")
-    
-    # Safe check for MongoDB connection
-    if hasattr(mongo_db, '_client') and mongo_db._client is not None:
+    if getattr(mongo_db, "_client", None) is not None:
         print("✅ MongoDB connected")
     else:
         print("⚠️ MongoDB not connected (runs will not be saved to history)")
@@ -53,9 +57,14 @@ async def startup():
 
 @app.on_event("shutdown")
 async def shutdown():
-    """Disconnect from Redis and MongoDB"""
-    await store.disconnect()
-    await mongo_db.disconnect()
+    try:
+        await store.disconnect()
+    except Exception:
+        pass
+    try:
+        await mongo_db.disconnect()
+    except Exception:
+        pass
     print("🔌 Disconnected")
 
 
@@ -65,7 +74,7 @@ async def shutdown():
 
 @app.get("/", tags=["meta"])
 async def root():
-    """Root endpoint — API information"""
+    """Root endpoint: API information"""
     return {
         "service": "AgentOS Backend",
         "version": "0.1.0",
@@ -76,8 +85,8 @@ async def root():
             "submit_goal": "POST /api/goal",
             "get_run": "GET /api/runs/{run_id}",
             "get_history": "GET /api/runs/history",
-            "websocket": "WS /api/ws/{run_id}"
-        }
+            "websocket": "WS /api/ws/{run_id}",
+        },
     }
 
 
@@ -90,18 +99,26 @@ app.include_router(ws_router, prefix="/api")
 
 
 # ---------------------------------------------------------------------------
-# Health check — supports both GET and HEAD for uptime monitors
+# Health check: GET for browsers, HEAD for UptimeRobot
+# Returns 503 when Redis is down
 # ---------------------------------------------------------------------------
 
-@app.get("/health", response_model=HealthResponse, tags=["meta"])
-async def health():
-    return HealthResponse()
+@app.api_route("/health", methods=["GET", "HEAD"], tags=["meta"])
+async def health(response: Response):
+    redis_ok = False
+    try:
+        await store.client.ping()
+        redis_ok = True
+    except Exception:
+        pass
 
+    if not redis_ok:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "degraded", "version": "0.1.0", "redis": False},
+        )
 
-@app.head("/health", tags=["meta"])
-async def health_head():
-    """HEAD request for uptime monitors (UptimeRobot, etc.)"""
-    return Response(status_code=200)
+    return {"status": "ok", "version": "0.1.0", "redis": True}
 
 
 # ---------------------------------------------------------------------------

@@ -1,14 +1,13 @@
 """
-planner.py — Smart planner with dynamic agent allocation.
+planner.py: Smart planner with dynamic agent allocation.
 
-Two-step process:
-  Step 1: Classify goal complexity → simple / moderate / complex
-  Step 2: Generate task DAG using tier-appropriate prompt + constraints
+Step 1: classify the goal as simple / moderate / complex.
+Step 2: build the task graph with a prompt for that level.
 
-This ensures:
-  - Simple goals ("What is React?")  → DIRECT ANSWER (no web search) or 1 researcher
-  - Moderate goals ("Compare X vs Y vs Z") → 1 worker per item, synthesizer merges
-  - Complex goals (multi-part research + code) → full pipeline, synthesizer merges
+Questions whose answer changes over time (people, rankings, prices, news)
+are never answered from model memory. They always go to web search.
+
+A browser task is only allowed when the task contains a real URL.
 """
 import json
 import re
@@ -17,11 +16,8 @@ from enum import Enum
 from config import settings
 from graph.models import Task, WorkerType
 from agents.base import BaseAgent
+from agents.freshness import needs_fresh_data
 
-
-# ---------------------------------------------------------------------------
-# Complexity tiers
-# ---------------------------------------------------------------------------
 
 class ComplexityTier(str, Enum):
     SIMPLE   = "simple"
@@ -29,29 +25,22 @@ class ComplexityTier(str, Enum):
     COMPLEX  = "complex"
 
 
-# ---------------------------------------------------------------------------
-# Direct answer patterns — no web search needed
-# ---------------------------------------------------------------------------
-
+# A goal may be answered directly only if it starts like a timeless question.
+# "who is", "when is", "where is", "which is" are removed on purpose,
+# because their answers often change.
 DIRECT_ANSWER_PATTERNS = [
-    "what is", "who is", "define", "explain",
-    "what are", "how does", "why is", "why does",
-    "what does", "when is", "where is", "which is"
+    "what is", "define", "explain", "what are",
+    "how does", "why is", "why does", "what does",
 ]
 
-RESEARCH_KEYWORDS = [
-    "latest", "current", "trend", "compare", "vs", "versus",
-    "pricing", "cost", "benchmark", "top", "best", "worst",
-    "news", "update", "2025", "2026", "2024", "recent",
-    "analysis", "review", "rating", "popular", "trending",
-    "write", "code", "function", "script", "program", 
-    "implement", "create", "build", "generate", "make"
-]
+# Words that mean the user wants work done (code, scripts), not a short answer
+_TASK_PATTERN = re.compile(
+    r"\b(?:write|code|function|script|program|implement|create|build|generate|make)\b"
+)
 
+# A real web address
+_URL_PATTERN = re.compile(r"https?://\S+")
 
-# ---------------------------------------------------------------------------
-# Step 1 — Classify complexity (fast, cheap call)
-# ---------------------------------------------------------------------------
 
 CLASSIFIER_PROMPT = """Classify this goal into exactly one complexity tier.
 
@@ -63,6 +52,7 @@ TIERS:
 EXAMPLES:
 "What is React?" → simple
 "What is JWT authentication?" → simple
+"Who is the richest person in the world?" → simple
 "Compare React vs Vue vs Angular" → moderate
 "Explain microservices architecture with pros and cons" → moderate
 "Write a Python function to find prime numbers" → complex
@@ -76,38 +66,15 @@ GOAL: {goal}
 Reply with ONLY one word: simple, moderate, or complex"""
 
 
-# ---------------------------------------------------------------------------
-# Step 2 — Generate tasks per tier
-# ---------------------------------------------------------------------------
-
-SIMPLE_PROMPT = """You are a task planning AI. This is a SIMPLE goal — it needs exactly 1 worker.
-
-RULE: Return a JSON array with EXACTLY 1 task.
-- Use "researcher" worker
-- No dependencies (empty array)
-- The researcher will answer directly — no summarizer or synthesizer needed
-
-GOAL: {goal}
-
-Output ONLY the JSON array:
-[
-  {{
-    "name": "research_and_answer",
-    "description": "Research and provide a complete answer to: {goal}",
-    "worker": "researcher",
-    "dependencies": []
-  }}
-]"""
-
-
 MODERATE_PROMPT = """You are a task planning AI. This is a MODERATE goal — it needs one researcher task per item being compared.
 
 RULES:
-1. Return a JSON array with ONE researcher task per item/framework/technology.
-2. Create ONE "researcher" task for EACH item being compared or researched.
-3. DO NOT add a summarizer or synthesizer task — that is handled automatically.
-4. Each task MUST have these exact fields: "name", "description", "worker", "dependencies"
-5. All researcher tasks have empty dependencies (they run in parallel).
+1. Return a JSON array with ONE researcher task per item/framework/technology being compared or researched.
+2. Each task MUST have these exact fields: "name", "description", "worker", "dependencies"
+3. Every task uses the "researcher" worker.
+4. All tasks have empty dependencies (they run in parallel).
+5. DO NOT add a summarizer or synthesizer task — that is handled automatically.
+6. Research task descriptions must name the technical topic in plain words and must not contain the user's example numbers.
 
 EXAMPLE FOR COMPARING 3 FRAMEWORKS:
 [
@@ -142,16 +109,22 @@ RULES:
 1. Return a JSON array with 3-7 tasks.
 2. Each task MUST have these exact fields: "name", "description", "worker", "dependencies"
 3. When the goal asks for "top N items" or "compare multiple items", create ONE researcher task for EACH item.
-4. ALL researcher tasks must have EMPTY dependencies (they run in parallel).
-5. DO NOT make researchers depend on each other — they run simultaneously.
+4. Researcher tasks that collect new information must have EMPTY dependencies (they run in parallel).
+5. Only a task that builds on earlier findings (for example a final plan) may depend on them.
 6. Use coder only if code execution is explicitly requested.
-7. DO NOT create separate "test" or "verify" tasks — the coder validates its own output.
+7. DO NOT create separate "test" or "verify" tasks — the coder checks its own output.
 8. Max 7 tasks — stay focused.
+9. Add a dependency ONLY when a task needs the actual output of another task.
+10. A plan or recommendation task depends on the research tasks it uses, NOT on the coder task.
+11. For a coder task, copy every output requirement and every rule from the goal word for word into its description (for example: the input data, tie-break rules, and what to print).
+12. Research task descriptions must name the technical topic in plain words and must not contain the user's example numbers.
+13. Use the "browser" worker ONLY when the goal contains a full URL that starts with http:// or https://, and put that URL inside the task description. If the goal only mentions "official documentation" of a product, use the "researcher" worker.
+14. Do NOT create a task that only writes a recommendation or a summary. The final answer step writes it, using all the results.
 
 AVAILABLE WORKERS:
-- researcher  : searches the web and summarizes findings
+- researcher  : searches the web and summarizes findings (use this for almost everything)
 - coder       : writes and runs Python code (only for actual coding tasks)
-- browser     : fetches content from a specific URL (use when goal mentions a specific URL, documentation page, or "visit this site")
+- browser     : reads ONE specific web page, only when a full URL is given in the goal
 
 EXAMPLE FOR "top 5 vector databases with code":
 [
@@ -220,29 +193,19 @@ GOAL: {goal}
 Output ONLY the JSON array (no explanation, no markdown), nothing else:"""
 
 
-# ---------------------------------------------------------------------------
-# Planner agent
-# ---------------------------------------------------------------------------
-
 class PlannerAgent(BaseAgent):
 
     def __init__(self):
-        super().__init__()  # BaseAgent handles model chain
+        super().__init__()
 
     async def plan(self, goal: str) -> list[Task]:
-        """
-        Dynamic agent allocation:
-          1. Classify complexity
-          2. Check if direct answer is possible (simple factual questions)
-          3. Generate tasks with tier-appropriate constraints
-        """
-        # Step 1 — classify
+        # Step 1: classify
         tier = await self._classify(goal)
         print(f"[Planner] Goal complexity: {tier.value.upper()} — '{goal[:60]}'")
 
-        # Step 2 — Check for direct answer (no web search needed)
+        # Step 2: direct answer only for timeless questions
         if self._should_answer_directly(goal, tier):
-            print(f"[Planner] Using DIRECT ANSWER (no web search)")
+            print("[Planner] Using DIRECT ANSWER (no web search)")
             return [Task(
                 name="direct_answer",
                 description=goal,
@@ -250,7 +213,7 @@ class PlannerAgent(BaseAgent):
                 dependencies=[],
             )]
 
-        # Step 3 — generate tasks for this tier
+        # Step 3: build tasks for this level
         task_dicts = await self._generate_tasks(goal, tier)
 
         if not task_dicts:
@@ -259,7 +222,7 @@ class PlannerAgent(BaseAgent):
                 "name": "research_goal",
                 "description": goal,
                 "worker": "researcher",
-                "dependencies": []
+                "dependencies": [],
             }]
 
         tasks = self._build_tasks(task_dicts)
@@ -272,83 +235,68 @@ class PlannerAgent(BaseAgent):
         return tasks
 
     # ------------------------------------------------------------------
-    # Helper: Check if goal can be answered directly
+    # Direct answer check
     # ------------------------------------------------------------------
 
     def _should_answer_directly(self, goal: str, tier: ComplexityTier) -> bool:
         """
-        Check if this goal can be answered directly without web search.
-        Examples: "What is Python?", "Who is Elon Musk?", "Explain inheritance"
+        True only for timeless questions like "What is a REST API?".
+        Anything that can change over time goes to web search.
         """
-        # Only simple goals qualify
         if tier != ComplexityTier.SIMPLE:
             return False
 
-        goal_lower = goal.lower().strip()
-        goal_lower = goal_lower.rstrip('?.').strip()
+        goal_lower = goal.lower().strip().rstrip("?.").strip()
 
-        # Must start with a direct answer pattern
-        starts_with_pattern = any(
-            goal_lower.startswith(pattern) for pattern in DIRECT_ANSWER_PATTERNS
-        )
-        if not starts_with_pattern:
+        if not any(goal_lower.startswith(p) for p in DIRECT_ANSWER_PATTERNS):
             return False
 
-        # Must be relatively short (under 20 words)
-        word_count = len(goal.split())
-        if word_count > 20:
+        if len(goal.split()) > 20:
             return False
 
-        # Must NOT contain research keywords (including code-related words)
-        for keyword in RESEARCH_KEYWORDS:
-            if keyword in goal_lower:
-                print(f"[Planner] Direct answer rejected: contains research keyword '{keyword}'")
-                return False
+        if needs_fresh_data(goal_lower):
+            print("[Planner] Direct answer rejected: the answer can change over time → web search")
+            return False
+
+        if _TASK_PATTERN.search(goal_lower):
+            print("[Planner] Direct answer rejected: this is a task, not a question")
+            return False
 
         return True
 
     # ------------------------------------------------------------------
-    # Step 1 — complexity classifier
+    # Step 1: complexity classifier
     # ------------------------------------------------------------------
 
     async def _classify(self, goal: str) -> ComplexityTier:
         prompt = CLASSIFIER_PROMPT.replace("{goal}", goal)
-        
         try:
             raw = await self.generate_with_fallback(prompt)
             tier_str = raw.strip().lower()
-
-            # Accept partial matches in case model adds punctuation
             if "complex" in tier_str:
                 return ComplexityTier.COMPLEX
-            elif "moderate" in tier_str:
+            if "moderate" in tier_str:
                 return ComplexityTier.MODERATE
-            else:
-                return ComplexityTier.SIMPLE
-
+            return ComplexityTier.SIMPLE
         except Exception as e:
             print(f"[Planner] Classifier error: {e} — defaulting to MODERATE")
             return ComplexityTier.MODERATE
 
     # ------------------------------------------------------------------
-    # Step 2 — task generation per tier
+    # Step 2: task generation per level
     # ------------------------------------------------------------------
 
     async def _generate_tasks(self, goal: str, tier: ComplexityTier) -> list[dict]:
-
-        # SIMPLE — skip LLM call entirely, return hardcoded single task
         if tier == ComplexityTier.SIMPLE:
             return [{
                 "name": "research_and_answer",
                 "description": f"Research and provide a complete, detailed answer to: {goal}",
                 "worker": "researcher",
-                "dependencies": []
+                "dependencies": [],
             }]
 
-        # MODERATE / COMPLEX — call LLM with tier-specific prompt
         prompt_template = (
-            MODERATE_PROMPT if tier == ComplexityTier.MODERATE
-            else COMPLEX_PROMPT
+            MODERATE_PROMPT if tier == ComplexityTier.MODERATE else COMPLEX_PROMPT
         )
         prompt = prompt_template.replace("{goal}", goal)
 
@@ -361,42 +309,39 @@ class PlannerAgent(BaseAgent):
             return []
 
     # ------------------------------------------------------------------
-    # JSON parsing — robust strategies
+    # JSON parsing
     # ------------------------------------------------------------------
 
     def _parse_json_robust(self, raw: str) -> list[dict]:
-        # Strategy 1: code block
         for match in re.findall(r"```(?:json)?\s*([\s\S]*?)```", raw):
             try:
                 data = json.loads(match.strip())
                 if isinstance(data, list):
                     return data
-            except:
+            except Exception:
                 continue
 
-        # Strategy 2: array pattern
-        for match in re.findall(r'\[\s*\{[\s\S]*?\}\s*\]', raw):
+        for match in re.findall(r"\[\s*\{[\s\S]*?\}\s*\]", raw):
             try:
                 data = json.loads(match)
                 if isinstance(data, list) and data:
                     return data
-            except:
+            except Exception:
                 continue
 
-        # Strategy 3: direct parse after stripping fences
         cleaned = re.sub(r"^```(?:json)?\s*", "", raw.strip())
         cleaned = re.sub(r"\s*```$", "", cleaned)
         try:
             data = json.loads(cleaned)
             if isinstance(data, list):
                 return data
-        except:
+        except Exception:
             pass
 
         return []
 
     # ------------------------------------------------------------------
-    # Build Task objects from raw dicts
+    # Build Task objects
     # ------------------------------------------------------------------
 
     def _build_tasks(self, task_dicts: list[dict]) -> list[Task]:
@@ -412,13 +357,19 @@ class PlannerAgent(BaseAgent):
         tasks: list[Task] = []
 
         for td in task_dicts:
-            task_name        = td.get("name", td.get("id", "unnamed_task"))
+            task_name = td.get("name", td.get("id", "unnamed_task"))
             task_description = td.get("description", td.get("task", ""))
-
             worker = worker_map.get(
                 td.get("worker", "researcher").lower().strip(),
-                WorkerType.RESEARCHER
+                WorkerType.RESEARCHER,
             )
+
+            # The browser worker can only read a page it has a URL for.
+            # Without a URL it would return nothing, so use the researcher.
+            if worker == WorkerType.BROWSER and not _URL_PATTERN.search(task_description):
+                print(f"[Planner] '{task_name}' asked for the browser but has no URL → using researcher")
+                worker = WorkerType.RESEARCHER
+
             task = Task(
                 name=task_name,
                 description=task_description,
@@ -428,13 +379,9 @@ class PlannerAgent(BaseAgent):
             tasks.append(task)
             name_to_id[task.name] = task.id
 
-        # Resolve dependency names → IDs
         for task, td in zip(tasks, task_dicts):
             deps = td.get("dependencies", td.get("depends_on", []))
-            task.dependencies = [
-                name_to_id[d] for d in deps
-                if d in name_to_id
-            ]
+            task.dependencies = [name_to_id[d] for d in deps if d in name_to_id]
 
         return tasks
 

@@ -2,34 +2,54 @@
 synthesizer.py — Final synthesis agent with source attribution.
 
 Flow:
-  - Extracts source URLs from researcher outputs
-  - Passes them to the synthesis prompt explicitly
-  - Final output includes a consolidated Sources section
-  - Still uses BaseAgent model fallback chain
+  - Code and its printed result are taken OUT of the text before the model
+    sees it, and replaced by a placeholder like [[CODE_RESULT_1]].
+  - The model writes the answer around the placeholders.
+  - Our code puts the REAL code and the REAL printed result back.
+    This way the model can never rewrite them.
+  - Source links are collected from the researcher outputs.
 """
+import re
+
 from graph.models import Task
 from db.mongo import mongo_db
 from agents.base import BaseAgent
-import re
 
-SYNTHESIZER_PROMPT = """You are a result aggregator. Your job is to combine outputs from multiple research agents into one structured final answer.
+# Matches the text the coder agent returns:
+#   Code:\n```python\n...\n```\n\nOutput:\n...
+# or, when it failed:
+#   Code (with errors after N attempts):\n```python\n...\n```\n\nLast error:\n...
+# A result ends at the next "[task_name]" header or at the end of the text.
+_CODER_BLOCK = re.compile(
+    r"Code(?: \(with errors after \d+ attempts\))?:\n```python\n(?P<code>.*?)\n```\n\n"
+    r"(?P<label>Output|Last error):\n(?P<result>.*?)"
+    r"(?=\n\n\[[A-Za-z_][A-Za-z0-9_\-]*\]\n|\Z)",
+    re.DOTALL,
+)
+
+SYNTHESIZER_PROMPT = """You are a result aggregator. Your job is to combine outputs from several research tasks into one structured final answer.
 
 ORIGINAL GOAL: {goal}
 
-AGENT OUTPUTS:
+TASK OUTPUTS:
 {outputs}
 
 SOURCES COLLECTED:
 {sources}
 
 RULES:
-- Only use information from the agent outputs provided above
-- Do NOT add new ideas, advice, or explanations not present in the inputs
-- Do NOT fill gaps with general knowledge — if data is missing, say so
-- Preserve factual content, numbers, code, and examples exactly as provided
-- Combine and deduplicate overlapping information across agents
-- Structure the answer clearly with headings and bullet points where appropriate
-- End with a consolidated **Sources** section containing ALL the URLs provided
+- Only use information from the task outputs above.
+- Do NOT add new ideas, advice, or explanations that are not in the outputs.
+- Do NOT fill gaps with general knowledge. If something was not found, write: "The research did not find this."
+- Never mention "agents", "the provided documentation", or how the research was done.
+- Where code and its result belong, write the placeholder (for example [[CODE_RESULT_1]]) on its own line, exactly as given. Do not write any code or program output yourself. The placeholder is replaced by the real code and real result afterwards.
+- The "Printed result" under a placeholder is for you to read. Use it for your explanation and recommendation, but do not copy it.
+- If a printed result looks wrong or the numbers do not add up, say so clearly. Do not silently correct it.
+- When the goal asks for a recommendation, give the reason, name one trade-off, and use the printed result as evidence when it is available. Do not recommend something that goes against the goal.
+- Preserve factual content and numbers exactly as given.
+- Combine and deduplicate overlapping information.
+- Structure the answer clearly with headings and bullet points where appropriate.
+- End with a consolidated **Sources** section containing ALL the URLs provided.
 
 Format in clean markdown.
 """
@@ -42,42 +62,61 @@ RESEARCH OUTPUT:
 {outputs}
 
 RULES:
-- Only use information from the research output above
-- Do NOT add new ideas or fill gaps with general knowledge
-- Preserve all facts, numbers, and sources exactly
-- Format clearly in markdown
-- Include any sources mentioned in the research
+- Only use information from the research output above.
+- Do NOT add new ideas or fill gaps with general knowledge. If something was not found, write: "The research did not find this."
+- Never mention "agents", "the provided documentation", or how the research was done.
+- Where code and its result belong, write the placeholder (for example [[CODE_RESULT_1]]) on its own line, exactly as given. Do not write any code or program output yourself.
+- Preserve all facts and numbers exactly.
+- Format clearly in markdown.
+- Include any sources mentioned in the research.
 """
+
+
+def _fill(template: str, values: dict) -> str:
+    """Fill {goal}, {outputs}, {sources} in ONE pass, so inserted text is never scanned again."""
+    return re.sub(
+        r"\{(goal|outputs|sources)\}",
+        lambda m: values.get(m.group(1), ""),
+        template,
+    )
 
 
 class SynthesizerAgent(BaseAgent):
 
     async def run(self, task: Task, run_id: str = "", goal: str = "") -> str:
-        print(f"[Synthesizer] Starting synthesis...")
+        print("[Synthesizer] Starting synthesis...")
 
-        # Extract sources from all agent outputs
-        sources = self._extract_sources(task.description)
+        # Sources come from the text WITHOUT code blocks (code can contain URLs)
+        sources = self._extract_sources(_CODER_BLOCK.sub("", task.description))
         print(f"[Synthesizer] Found {len(sources)} sources")
+
+        # Take the code out and leave placeholders for the model
+        marked_text, code_blocks = self._mark_code_blocks(task.description)
+        if code_blocks:
+            print(f"[Synthesizer] Protected {len(code_blocks)} code block(s) from rewriting")
 
         actual_goal = goal or task.description[:200]
 
         if sources:
-            sources_text = "\n".join(f"- {s}" for s in sources)
-            prompt = SYNTHESIZER_PROMPT\
-                .replace("{goal}", actual_goal)\
-                .replace("{outputs}", task.description)\
-                .replace("{sources}", sources_text)
+            prompt = _fill(SYNTHESIZER_PROMPT, {
+                "goal": actual_goal,
+                "outputs": marked_text,
+                "sources": "\n".join(f"- {s}" for s in sources),
+            })
         else:
-            prompt = SIMPLE_SYNTHESIZER_PROMPT\
-                .replace("{goal}", actual_goal)\
-                .replace("{outputs}", task.description)
+            prompt = _fill(SIMPLE_SYNTHESIZER_PROMPT, {
+                "goal": actual_goal,
+                "outputs": marked_text,
+            })
 
-        output = await self.generate_with_fallback(prompt)
+        output = await self.generate_with_fallback(prompt, timeout=60)
 
-        # If sources exist but model didn't include them, append manually
+        # Put the REAL code and REAL printed result back
+        output = self._put_code_back(output, code_blocks)
+
+        # If sources exist but the model did not include them, add them
         if sources and "sources" not in output.lower():
-            source_block = "\n\n---\n## Sources\n" + "\n".join(f"- {s}" for s in sources)
-            output += source_block
+            output += "\n\n---\n## Sources\n" + "\n".join(f"- {s}" for s in sources)
             print(f"[Synthesizer] Appended {len(sources)} sources manually")
 
         print(f"[Synthesizer] Done — {len(output)} chars, {len(sources)} sources")
@@ -91,58 +130,93 @@ class SynthesizerAgent(BaseAgent):
 
         return output
 
+    # ------------------------------------------------------------------
+    # Code protection
+    # ------------------------------------------------------------------
+
+    def _mark_code_blocks(self, text: str) -> tuple[str, list[dict]]:
+        """Replace each coder block with a placeholder. Returns (new text, blocks)."""
+        blocks: list[dict] = []
+
+        def repl(m: re.Match) -> str:
+            blocks.append({
+                "code": m.group("code"),
+                "label": m.group("label"),
+                "result": m.group("result").strip(),
+            })
+            token = f"[[CODE_RESULT_{len(blocks)}]]"
+            return (
+                f"{token}\n"
+                f"(The program's printed result is shown below so you can read it. "
+                f"Do not copy it. {token} is replaced by the real code and result.)\n"
+                f"Printed result:\n{m.group('result').strip()}\n"
+            )
+
+        return _CODER_BLOCK.sub(repl, text), blocks
+
+    def _render_block(self, block: dict) -> str:
+        label = "Output" if block["label"] == "Output" else "Last error (the code did not run successfully)"
+        return (
+            f"```python\n{block['code']}\n```\n\n"
+            f"**{label}:**\n```text\n{block['result']}\n```"
+        )
+
+    def _put_code_back(self, output: str, blocks: list[dict]) -> str:
+        """Replace placeholders with the real code. Add any block the model forgot."""
+        missing = []
+        for i, block in enumerate(blocks, 1):
+            token = f"[[CODE_RESULT_{i}]]"
+            rendered = self._render_block(block)
+            if token in output:
+                output = output.replace(token, rendered)
+            else:
+                missing.append(rendered)
+
+        if not missing:
+            return output
+
+        extra = "\n\n## Code and Result\n\n" + "\n\n".join(missing) + "\n\n"
+
+        # Put it before the Sources section if there is one
+        matches = list(re.finditer(r"\n(?:#{1,6}\s*)?\*{0,2}Sources\*{0,2}:?[ \t]*\n", output))
+        if matches:
+            pos = matches[-1].start()
+            return output[:pos] + extra + output[pos:]
+        return output + extra
+
+    # ------------------------------------------------------------------
+    # Sources
+    # ------------------------------------------------------------------
+
     def _extract_sources(self, text: str) -> list[str]:
         """
-        Extract URLs from agent outputs.
-        Looks for:
-        - Markdown links: [Title](URL)
-        - Bare URLs: https://...
-        - Sources section with plain URLs
+        Extract source links from the researcher outputs.
+        Markdown links come first (they have titles), then bare URLs.
+        Each page is listed only once, even if it appears in both forms.
         """
         sources = []
-
-        # Strategy 1: markdown links [Title](URL)
-        md_links = re.findall(r'\[([^\]]+)\]\((https?://[^\)]+)\)', text)
-        for title, url in md_links:
-            sources.append(f"[{title}]({url})")
-
-        # Strategy 2: Sources section with plain URLs
-        sources_section = re.search(
-            r'(?:Sources|References|Links):\s*(.+?)(?=\n\n|\n$|$)',
-            text,
-            re.DOTALL | re.IGNORECASE
-        )
-        if sources_section:
-            section_text = sources_section.group(1)
-            urls_in_section = re.findall(r'https?://[^\s\'"<>\)\]]+', section_text)
-            for url in urls_in_section:
-                if url not in sources:
-                    sources.append(url)
-
-        # Strategy 3: bare URLs anywhere in text
-        bare_urls = re.findall(r'https?://[^\s\'"<>\)\]]+', text)
-        for url in bare_urls:
-            if not re.search(r'\[' + re.escape(url) + r'\]', text):
-                if url not in sources:
-                    sources.append(url)
-
-        # Strategy 4: titled URLs (e.g. "Title - https://...")
-        titled_urls = re.findall(r'([A-Za-z0-9\s]+)[\s-]+(https?://[^\s\'"<>\)\]]+)', text)
-        for title, url in titled_urls:
-            if len(title.strip()) > 3:
-                sources.append(f"[{title.strip()}]({url})")
-
-        # Deduplicate preserving order
         seen = set()
-        unique_sources = []
-        for s in sources:
-            url_match = re.search(r'(https?://[^\]]+)', s)
-            key = url_match.group(1) if url_match else s
+
+        def clean(url: str) -> str:
+            return url.strip().rstrip(".,;:)]}'\"")
+
+        # 1. Markdown links: [Title](URL)
+        for title, url in re.findall(r'\[([^\]]+)\]\((https?://[^\s\)]+)\)', text):
+            url = clean(url)
+            key = url.rstrip("/")
             if key not in seen:
                 seen.add(key)
-                unique_sources.append(s)
+                sources.append(f"[{title.strip()}]({url})")
 
-        return unique_sources[:15]
+        # 2. Bare URLs that are not already listed
+        for url in re.findall(r'https?://[^\s\'"<>\)\]]+', text):
+            url = clean(url)
+            key = url.rstrip("/")
+            if key not in seen:
+                seen.add(key)
+                sources.append(url)
+
+        return sources[:15]
 
 
 synthesizer_agent = SynthesizerAgent()

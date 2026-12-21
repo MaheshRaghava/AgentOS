@@ -44,10 +44,10 @@ export function useAgentSocket(runId: string | null) {
       try {
         const msg = JSON.parse(event.data)
         console.log('[WS] Message received:', msg)
-        
+
         // Handle different event formats
         const eventType = msg.event || msg.type
-        
+
         if (eventType === 'run_state') {
           const data = msg.data || msg
           console.log('[WS] run_state:', data)
@@ -57,13 +57,34 @@ export function useAgentSocket(runId: string | null) {
             setTasks(data.tasks)
           }
           addLogLine({ type: 'system', text: `Run loaded — ${data.tasks?.length || 0} tasks planned` })
+
+          // Fast run: the run finished before we connected, so the
+          // final answer comes inside this first message.
+          const status = data.final_output
+            ? 'completed'
+            : String(data.status || '').toLowerCase()
+          if (data.final_output) {
+            setFinalOutput(data.final_output)
+          }
+          if (status === 'completed') {
+            setRunStatus('completed')
+            addLogLine({
+              type: 'success',
+              text: data.final_output
+                ? '✓ Run already finished — final output ready'
+                : '✓ Run already finished',
+            })
+          } else if (status === 'failed') {
+            setRunStatus('failed')
+            addLogLine({ type: 'error', text: '✗ Run already failed' })
+          }
         }
         else if (eventType === 'task_update') {
           const data = msg.data || msg
           const status = data.status
           const taskId = data.task_id || data.id
           const taskName = data.name
-          
+
           if (taskId && taskName) {
             updateTask({
               id: taskId,
