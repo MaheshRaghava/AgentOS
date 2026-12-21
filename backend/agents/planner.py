@@ -8,6 +8,11 @@ Questions whose answer changes over time (people, rankings, prices, news)
 are never answered from model memory. They always go to web search.
 
 A browser task is only allowed when the task contains a real URL.
+
+The task graph is checked before it is used:
+  - at most MAX_TASKS tasks
+  - unknown or self dependencies are removed
+  - circular dependencies are broken (otherwise tasks would never run)
 """
 import json
 import re
@@ -24,6 +29,9 @@ class ComplexityTier(str, Enum):
     MODERATE = "moderate"
     COMPLEX  = "complex"
 
+
+# Most tasks one run may have (protects rate limits on the free tier)
+MAX_TASKS = 7
 
 # A goal may be answered directly only if it starts like a timeless question.
 # "who is", "when is", "where is", "which is" are removed on purpose,
@@ -353,6 +361,12 @@ class PlannerAgent(BaseAgent):
             "synthesizer": WorkerType.SYNTHESIZER,
         }
 
+        # Keep only dict entries, and no more than MAX_TASKS
+        task_dicts = [td for td in task_dicts if isinstance(td, dict)]
+        if len(task_dicts) > MAX_TASKS:
+            print(f"[Planner] Plan had {len(task_dicts)} tasks — keeping the first {MAX_TASKS}")
+            task_dicts = task_dicts[:MAX_TASKS]
+
         name_to_id: dict[str, str] = {}
         tasks: list[Task] = []
 
@@ -360,7 +374,7 @@ class PlannerAgent(BaseAgent):
             task_name = td.get("name", td.get("id", "unnamed_task"))
             task_description = td.get("description", td.get("task", ""))
             worker = worker_map.get(
-                td.get("worker", "researcher").lower().strip(),
+                str(td.get("worker", "researcher")).lower().strip(),
                 WorkerType.RESEARCHER,
             )
 
@@ -381,9 +395,66 @@ class PlannerAgent(BaseAgent):
 
         for task, td in zip(tasks, task_dicts):
             deps = td.get("dependencies", td.get("depends_on", []))
-            task.dependencies = [name_to_id[d] for d in deps if d in name_to_id]
+            if not isinstance(deps, list):
+                deps = []
 
+            resolved: list[str] = []
+            for d in deps:
+                if d == task.name:
+                    print(f"[Planner] '{task.name}' depends on itself → removed")
+                elif d not in name_to_id:
+                    print(f"[Planner] '{task.name}' depends on unknown task '{d}' → removed")
+                elif name_to_id[d] not in resolved:
+                    resolved.append(name_to_id[d])
+            task.dependencies = resolved
+
+        self._break_cycles(tasks)
         return tasks
 
+    # ------------------------------------------------------------------
+    # Cycle check
+    # ------------------------------------------------------------------
+
+    def _break_cycles(self, tasks: list[Task]) -> None:
+        """
+        If tasks depend on each other in a circle, none of them can ever
+        start. Find them and remove the links between the stuck tasks so
+        they can run.
+        """
+        done: set[str] = set()
+        progress = True
+        while progress:
+            progress = False
+            for t in tasks:
+                if t.id not in done and all(d in done for d in t.dependencies):
+                    done.add(t.id)
+                    progress = True
+
+        stuck = [t for t in tasks if t.id not in done]
+        if not stuck:
+            return
+
+        by_id = {t.id: t for t in stuck}
+
+        def reaches_itself(start_id: str) -> bool:
+            seen: set[str] = set()
+            stack = [start_id]
+            while stack:
+                cur = stack.pop()
+                for d in by_id[cur].dependencies:
+                    if d == start_id:
+                        return True
+                    if d in by_id and d not in seen:
+                        seen.add(d)
+                        stack.append(d)
+            return False
+
+        # Only tasks that are really inside a circle lose their links to each
+        # other. A task that just waits on a circle keeps its dependency.
+        in_cycle = {t.id for t in stuck if reaches_itself(t.id)}
+        print(f"[Planner] WARNING: circular dependencies in {[by_id[i].name for i in in_cycle]} — breaking them")
+        for t in stuck:
+            if t.id in in_cycle:
+                t.dependencies = [d for d in t.dependencies if d not in in_cycle]
 
 planner = PlannerAgent()

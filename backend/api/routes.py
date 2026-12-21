@@ -179,6 +179,16 @@ async def create_goal(
     )
 
 
+# NOTE: /runs/history MUST stay above /runs/{run_id}.
+# FastAPI uses the first route that matches, so if {run_id} came first,
+# the word "history" would be read as a run id and return 404.
+@router.get("/runs/history", tags=["runs"])
+async def get_run_history():
+    from db.mongo import mongo_db
+    runs = await mongo_db.get_run_history(limit=20)
+    return {"runs": runs}
+
+
 @router.get("/runs/{run_id}", tags=["runs"])
 async def get_run(run_id: str):
     try:
@@ -211,10 +221,3 @@ async def get_run(run_id: str):
             for t in run.tasks
         ],
     }
-
-
-@router.get("/runs/history", tags=["runs"])
-async def get_run_history():
-    from db.mongo import mongo_db
-    runs = await mongo_db.get_run_history(limit=20)
-    return {"runs": runs}
