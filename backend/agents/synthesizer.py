@@ -7,6 +7,8 @@ Flow:
   - The model writes the answer around the placeholders.
   - Our code puts the REAL code and the REAL printed result back.
     This way the model can never rewrite them.
+  - A "Review note" from the coder is kept apart and shown ONCE by our code,
+    so the model cannot repeat it.
   - Source links are collected from the researcher outputs.
 """
 import re
@@ -27,6 +29,8 @@ _CODER_BLOCK = re.compile(
     re.DOTALL,
 )
 
+_REVIEW_NOTE_SPLIT = "\n\nReview note:"
+
 SYNTHESIZER_PROMPT = """You are a result aggregator. Your job is to combine outputs from several research tasks into one structured final answer.
 
 ORIGINAL GOAL: {goal}
@@ -42,8 +46,11 @@ RULES:
 - Do NOT add new ideas, advice, or explanations that are not in the outputs.
 - Do NOT fill gaps with general knowledge. If something was not found, write: "The research did not find this."
 - Never mention "agents", "the provided documentation", or how the research was done.
+- If task outputs give different values for the same fact (for example two version numbers), say that they differ and show each one. Do not pick one silently.
 - Where code and its result belong, write the placeholder (for example [[CODE_RESULT_1]]) on its own line, exactly as given. Do not write any code or program output yourself. The placeholder is replaced by the real code and real result afterwards.
 - The "Printed result" under a placeholder is for you to read. Use it for your explanation and recommendation, but do not copy it.
+- A "Review note" under a placeholder is shown automatically after the code. Do not repeat it or write your own note about it. If it says the result is unreliable, do not use that result as evidence.
+- If the printed result shows that something could not be measured (for example it could not connect), say so in one plain sentence and say the script must be run where those services are running. Never present a missing or 0 value as a real measurement.
 - If a printed result looks wrong or the numbers do not add up, say so clearly. Do not silently correct it.
 - When the goal asks for a recommendation, give the reason, name one trade-off, and use the printed result as evidence when it is available. Do not recommend something that goes against the goal.
 - Preserve factual content and numbers exactly as given.
@@ -66,6 +73,8 @@ RULES:
 - Do NOT add new ideas or fill gaps with general knowledge. If something was not found, write: "The research did not find this."
 - Never mention "agents", "the provided documentation", or how the research was done.
 - Where code and its result belong, write the placeholder (for example [[CODE_RESULT_1]]) on its own line, exactly as given. Do not write any code or program output yourself.
+- A "Review note" under a placeholder is shown automatically after the code. Do not repeat it.
+- If the printed result shows that something could not be measured, say so in one plain sentence. Never present a missing or 0 value as a real measurement.
 - Preserve all facts and numbers exactly.
 - Format clearly in markdown.
 - Include any sources mentioned in the research.
@@ -139,27 +148,46 @@ class SynthesizerAgent(BaseAgent):
         blocks: list[dict] = []
 
         def repl(m: re.Match) -> str:
+            result = m.group("result").strip()
+            note = ""
+
+            # Keep the coder's review note apart from the printed result
+            if _REVIEW_NOTE_SPLIT in result:
+                result, note = result.split(_REVIEW_NOTE_SPLIT, 1)
+                result, note = result.strip(), note.strip()
+
             blocks.append({
                 "code": m.group("code"),
                 "label": m.group("label"),
-                "result": m.group("result").strip(),
+                "result": result,
+                "note": note,
             })
             token = f"[[CODE_RESULT_{len(blocks)}]]"
-            return (
+
+            marked = (
                 f"{token}\n"
                 f"(The program's printed result is shown below so you can read it. "
                 f"Do not copy it. {token} is replaced by the real code and result.)\n"
-                f"Printed result:\n{m.group('result').strip()}\n"
+                f"Printed result:\n{result}\n"
             )
+            if note:
+                marked += (
+                    f"Review note (shown automatically after the code, do not repeat it): "
+                    f"{note}\n"
+                )
+            return marked
 
         return _CODER_BLOCK.sub(repl, text), blocks
 
     def _render_block(self, block: dict) -> str:
         label = "Output" if block["label"] == "Output" else "Last error (the code did not run successfully)"
-        return (
+        rendered = (
             f"```python\n{block['code']}\n```\n\n"
             f"**{label}:**\n```text\n{block['result']}\n```"
         )
+        if block.get("note"):
+            rendered += f"\n\n**Review note:** {block['note']}"
+        return rendered
 
     def _put_code_back(self, output: str, blocks: list[dict]) -> str:
         """Replace placeholders with the real code. Add any block the model forgot."""

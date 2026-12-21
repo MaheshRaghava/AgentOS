@@ -137,6 +137,14 @@ OFFICIAL_DOMAINS = {
         "domains": ["nginx.org/en/docs", "docs.nginx.com"],
         "fallback_query": "NGINX official documentation HTTP load balancer"
     },
+        "valkey": {
+        "domains": ["valkey.io"],
+        "fallback_query": "Valkey official documentation valkey.io"
+    },
+    "memcached": {
+        "domains": ["memcached.org", "docs.memcached.org"],
+        "fallback_query": "Memcached official documentation memcached.org"
+    },
 }
 
 RESEARCHER_PROMPT = """You are a research assistant. Based on the search results and page content below, write a clear and factual summary.

@@ -5,7 +5,8 @@ Called by dispatcher when task.worker == WorkerType.CODER
 Two checks:
   1. The code must run without an error (up to 3 attempts).
   2. A review step reads the printed result and looks for mistakes such as
-     a value printed twice, a missing value, or numbers that do not add up.
+     a value printed twice, a missing value, a fake 0 from a failed
+     measurement, or numbers that do not add up.
      A crash is easy to see. A wrong result is not, so this step is needed.
 
 This is basic safety, not a real sandbox. The code runs in a subprocess
@@ -28,6 +29,8 @@ Rules:
 - Follow EVERY rule in the task exactly. This includes tie-break rules and what happens to stored data when an item is removed. If a rule needs extra data (for example a "last used" time that changes on every access), keep that data and update it.
 - Print ONLY what the task asks for. Do not print a recommendation, summary, or advice unless the task asks for it.
 - Use a separate variable for each value. Before you print, check that each label is printed with its own variable and no value is printed twice by mistake.
+- NEVER hide a failure. Do not use a catch-all `except` that returns a default number such as 0. If a connection or a step fails, print one clear line that says what failed (for example "Redis: could not connect to 127.0.0.1:6379") and print no number for it.
+- If the task asks for a benchmark or timing, do a short warm-up first, time each operation the task names separately (for example GET and SET), and print the average and the 95th percentile for each.
 - The task may contain a part that starts with "--- NOTES FROM EARLIER TASKS". Use it only as background. The part before it is what you must do.
 """
 
@@ -46,6 +49,7 @@ Rules:
 - NEVER use input() — the code runs non-interactively. Use hardcoded values instead.
 - Follow EVERY rule in the task exactly (tie-breaks, ordering, what happens when an item is removed).
 - Print ONLY what the task asks for.
+- NEVER hide a failure. Do not return a default number such as 0 when something fails. Print one clear line that says what failed.
 - Keep the parts of the code that already work.
 """
 
@@ -64,6 +68,10 @@ Check only these things:
 2. Is each printed label shown with its own value (no value printed twice by mistake)?
 3. Do the numbers add up when the task gives enough facts to check them (for example: hits + misses = number of requests)?
 4. Does the code follow every rule in the task (tie-breaks, ordering, what happens when an item is removed)?
+5. Is any measured value exactly 0, empty, or missing where a real number is expected? That means the measurement failed. It is a PROBLEM, unless the output clearly says what could not be measured.
+
+A clear message that a service could not be reached is acceptable. It is NOT a problem.
+Describe only what you can see in the output. Do not guess the cause.
 
 Reply with exactly "OK" if everything is correct.
 Otherwise reply with "PROBLEM:" followed by one or two short sentences that say what is wrong.
