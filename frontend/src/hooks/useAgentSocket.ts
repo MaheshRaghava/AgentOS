@@ -111,8 +111,10 @@ export function useAgentSocket(runId: string | null) {
           setRunStatus('completed')
         }
         else if (eventType === 'run_failed') {
+          const data = msg.data || msg
+          const reason = typeof data.error === 'string' && data.error ? `: ${data.error}` : ''
           setRunStatus('failed')
-          addLogLine({ type: 'error', text: '✗ Run failed' })
+          addLogLine({ type: 'error', text: `✗ Run failed${reason}` })
         }
       } catch (e) {
         console.error('[WS] Parse error:', e, event.data)

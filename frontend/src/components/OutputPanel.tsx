@@ -60,10 +60,26 @@ function MarkdownView({ text }: { text: string }) {
   )
 }
 
+// Save the answer as a Markdown (.md) file
+function downloadMarkdown(text: string) {
+  const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `agentos-answer-${new Date().toISOString().slice(0, 10)}.md`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+}
+
 export default function OutputPanel() {
-  const { finalOutput, runStatus, goal } = useRunStore()
+  const { finalOutput, runStatus, goal, logLines } = useRunStore()
   const [outputCopied, setOutputCopied] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
+
+  // The newest error line from the Agent Log (used when a run fails)
+  const lastError = [...logLines].reverse().find((l) => l.type === 'error')?.text
 
   function copyOutput() {
     navigator.clipboard.writeText(finalOutput).then(() => {
@@ -72,16 +88,24 @@ export default function OutputPanel() {
     })
   }
 
-  // Close the full screen window with the Esc key
+  // While the full screen window is open:
+  //  - the Esc key closes it
+  //  - the page behind it cannot scroll (important on phones, where the page scrolls)
   useEffect(() => {
     if (!isFullscreen) return
+
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
 
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') setIsFullscreen(false)
     }
-
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+
+    return () => {
+      document.body.style.overflow = previousOverflow
+      window.removeEventListener('keydown', onKeyDown)
+    }
   }, [isFullscreen])
 
   // If the output is cleared (for example a new run starts), close the window
@@ -106,6 +130,13 @@ export default function OutputPanel() {
               <button className="copy-output-btn" onClick={copyOutput}>
                 {outputCopied ? '✓ Copied' : 'Copy'}
               </button>
+              <button
+                className="copy-output-btn"
+                onClick={() => downloadMarkdown(finalOutput)}
+                title="Download as a Markdown (.md) file"
+              >
+                Download
+              </button>
             </div>
           )}
         </div>
@@ -120,10 +151,23 @@ export default function OutputPanel() {
             </div>
           )}
 
-          {!finalOutput && runStatus !== 'idle' && (
+          {!finalOutput && runStatus !== 'idle' && runStatus !== 'failed' && (
             <div className="output-waiting">
               <div className="spinner" />
               <p>Agents working on: <em>{goal}</em></p>
+            </div>
+          )}
+
+          {!finalOutput && runStatus === 'failed' && (
+            <div className="output-failed" role="alert">
+              <p className="output-failed-title">This run did not finish</p>
+              <p className="output-failed-text">
+                The AI service may be busy, or one step could not be completed.
+                Please try again in a minute, or try a shorter goal.
+              </p>
+              {lastError && (
+                <p className="output-failed-detail">{lastError.slice(0, 220)}</p>
+              )}
             </div>
           )}
 
@@ -145,6 +189,13 @@ export default function OutputPanel() {
               <div className="output-fullscreen-actions">
                 <button className="copy-output-btn" onClick={copyOutput}>
                   {outputCopied ? '✓ Copied' : 'Copy'}
+                </button>
+                <button
+                  className="copy-output-btn"
+                  onClick={() => downloadMarkdown(finalOutput)}
+                  title="Download as a Markdown (.md) file"
+                >
+                  Download
                 </button>
                 <button
                   className="dag-fullscreen-close"

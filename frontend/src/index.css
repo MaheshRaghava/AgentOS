@@ -60,10 +60,6 @@ body {
   background: var(--surface);
   flex-shrink: 0;
 }
-.goal-header { margin-bottom: 10px; }
-.logo { font-size: 20px; font-weight: 700; }
-.logo span { color: var(--accent); }
-.tagline { font-size: 11px; color: var(--muted); margin-top: 2px; }
 
 .goal-form { display: flex; flex-direction: column; gap: 8px; }
 .goal-textarea {
@@ -87,16 +83,54 @@ body {
 .run-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .run-btn.running { background: var(--amber); }
 
+/* Messages under the text box */
+.form-message {
+  font-size: 12px; line-height: 1.5;
+  padding: 8px 10px; border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface2); color: var(--text);
+}
+.form-message-error {
+  border-color: var(--red); color: #fca5a5;
+  background: rgba(239, 68, 68, 0.08);
+}
+.form-message-info {
+  border-color: var(--accent); color: #c4b5fd;
+  background: rgba(124, 58, 237, 0.08);
+}
+.wake-notice {
+  font-size: 12px; line-height: 1.5;
+  padding: 8px 10px; border-radius: 6px;
+  color: var(--amber);
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+/* Example prompts */
 .examples { margin-top: 10px; }
 .examples-label { font-size: 11px; color: var(--muted); margin-bottom: 6px; }
 .example-pills { display: flex; flex-direction: column; gap: 4px; }
 .example-pill {
+  display: flex; align-items: center; gap: 8px;
   background: var(--surface2); border: 1px solid var(--border);
   border-radius: 6px; color: var(--muted); font-size: 11px;
   padding: 5px 10px; cursor: pointer; text-align: left;
   transition: border-color .15s, color .15s;
 }
 .example-pill:hover:not(:disabled) { border-color: var(--accent); color: var(--text); }
+.example-pill:disabled { opacity: 0.5; cursor: not-allowed; }
+.example-tag {
+  flex-shrink: 0;
+  font-size: 10px; font-weight: 600;
+  padding: 1px 7px; border-radius: 99px;
+  color: #c4b5fd; background: rgba(124, 58, 237, 0.15);
+  border: 1px solid rgba(124, 58, 237, 0.35);
+  white-space: nowrap;
+}
+.example-text {
+  min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 /* ── Task DAG ────────────────────────────── */
 .task-dag {
@@ -277,6 +311,22 @@ body {
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* Failed run */
+.output-failed {
+  height: 100%;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  text-align: center; gap: 8px; padding: 16px;
+}
+.output-failed-title { color: var(--red); font-size: 14px; font-weight: 600; }
+.output-failed-text {
+  color: var(--muted); font-size: 12px; line-height: 1.6; max-width: 420px;
+}
+.output-failed-detail {
+  color: var(--muted); font-size: 11px; font-family: monospace;
+  max-width: 480px; word-break: break-word; opacity: 0.8;
+}
+
 /* ── Markdown ────────────────────────────── */
 .markdown-body { color: var(--text); line-height: 1.7; }
 .markdown-body h1,.markdown-body h2,.markdown-body h3 {
@@ -387,7 +437,7 @@ body {
   line-height: 1.6;
 }
 
-/* ── Output Panel Fullscreen ────────────────────────────────────────────
+/* ── Output Panel Fullscreen ──────────────────────────────────────────────────
    It reuses the Task Graph fullscreen overlay, panel, header and close button,
    so both full screen windows look the same. */
 .output-actions {
@@ -416,4 +466,56 @@ body {
 
 .output-fullscreen-body .markdown-body {
   font-size: 15px;
+}
+
+/* ── Touch screens: the "Ctrl+Enter" hint is not useful there ─────────────── */
+@media (hover: none) {
+  .hint { display: none; }
+  .goal-actions { justify-content: flex-end; }
+}
+
+/* ── Tablets and phones: one column, and the page scrolls ─────────────────── */
+@media (max-width: 900px) {
+  body {
+    height: auto;
+    min-height: 100vh;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+  .app { height: auto; min-height: 100vh; }
+
+  .app-header { flex-wrap: wrap; gap: 4px 12px; padding: 10px 14px; }
+
+  .app-main {
+    grid-template-columns: 1fr;
+    flex: none;
+    overflow: visible;
+  }
+  .col-left, .col-right { overflow: visible; }
+
+  /* The graph needs a fixed height, because it cannot fill leftover space */
+  .task-dag { flex: none; }
+  .dag-canvas { flex: none; height: 340px; }
+
+  .agent-log { flex: none; max-height: 260px; }
+
+  .output-panel { flex: none; }
+  .output-body { flex: none; overflow-y: visible; min-height: 200px; }
+  .output-failed { height: auto; min-height: 200px; }
+
+  /* 16px stops phones from zooming in when you tap the text box */
+  .goal-textarea { font-size: 16px; }
+
+  /* Bigger buttons are easier to tap */
+  .run-btn { padding: 10px 18px; }
+  .copy-output-btn { padding: 6px 12px; }
+  .dag-expand-btn { padding: 4px 10px; }
+  .example-pill { padding: 8px 10px; }
+}
+
+@media (max-width: 600px) {
+  .dag-fullscreen-panel { width: 96vw; height: 94vh; border-radius: 10px; }
+  .dag-fullscreen-header { padding: 10px 12px; }
+  .output-fullscreen-body { padding: 16px 14px 32px; }
+  .output-fullscreen-body .markdown-body { font-size: 14px; }
 }
