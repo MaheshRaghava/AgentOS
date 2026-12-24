@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { useRunStore } from '../store/runStore'
@@ -37,9 +37,33 @@ function CodeBlock({ children, className }: { children?: React.ReactNode; classN
   )
 }
 
+// How code is drawn inside the markdown.
+// Both the normal view and the full screen view use it, so they always look the same.
+const markdownComponents = {
+  code({ node, className, children, ...props }: any) {
+    const isBlock = className?.startsWith('language-') || String(children).includes('\n')
+    if (isBlock) {
+      return <CodeBlock className={className}>{children}</CodeBlock>
+    }
+    // Inline code — no copy button
+    return <code className={className} {...props}>{children}</code>
+  },
+}
+
+function MarkdownView({ text }: { text: string }) {
+  return (
+    <div className="markdown-body">
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+        {text}
+      </ReactMarkdown>
+    </div>
+  )
+}
+
 export default function OutputPanel() {
   const { finalOutput, runStatus, goal } = useRunStore()
   const [outputCopied, setOutputCopied] = useState(false)
+  const [isFullscreen, setIsFullscreen] = useState(false)
 
   function copyOutput() {
     navigator.clipboard.writeText(finalOutput).then(() => {
@@ -48,54 +72,98 @@ export default function OutputPanel() {
     })
   }
 
+  // Close the full screen window with the Esc key
+  useEffect(() => {
+    if (!isFullscreen) return
+
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setIsFullscreen(false)
+    }
+
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isFullscreen])
+
+  // If the output is cleared (for example a new run starts), close the window
+  useEffect(() => {
+    if (!finalOutput) setIsFullscreen(false)
+  }, [finalOutput])
+
   return (
-    <div className="output-panel">
-      <div className="output-header">
-        <span className="output-title">Final Output</span>
-        {finalOutput && (
-          <button className="copy-output-btn" onClick={copyOutput}>
-            {outputCopied ? '✓ Copied' : 'Copy'}
-          </button>
-        )}
+    <>
+      <div className="output-panel">
+        <div className="output-header">
+          <span className="output-title">Final Output</span>
+          {finalOutput && (
+            <div className="output-actions">
+              <button
+                className="dag-expand-btn"
+                onClick={() => setIsFullscreen(true)}
+                title="Expand to fullscreen"
+              >
+                ⛶
+              </button>
+              <button className="copy-output-btn" onClick={copyOutput}>
+                {outputCopied ? '✓ Copied' : 'Copy'}
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="output-body">
+          {!finalOutput && runStatus === 'idle' && (
+            <div className="output-empty">
+              <p>Final answer will appear here</p>
+              <p style={{ fontSize: 12, opacity: 0.5, marginTop: 8 }}>
+                Agents will research, analyze, and synthesize a response
+              </p>
+            </div>
+          )}
+
+          {!finalOutput && runStatus !== 'idle' && (
+            <div className="output-waiting">
+              <div className="spinner" />
+              <p>Agents working on: <em>{goal}</em></p>
+            </div>
+          )}
+
+          {finalOutput && <MarkdownView text={finalOutput} />}
+        </div>
       </div>
 
-      <div className="output-body">
-        {!finalOutput && runStatus === 'idle' && (
-          <div className="output-empty">
-            <p>Final answer will appear here</p>
-            <p style={{ fontSize: 12, opacity: 0.5, marginTop: 8 }}>
-              Agents will research, analyze, and synthesize a response
-            </p>
-          </div>
-        )}
+      {/* Full screen window (same look as the Task Graph full screen) */}
+      {isFullscreen && finalOutput && (
+        <div
+          className="dag-fullscreen-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setIsFullscreen(false)
+          }}
+        >
+          <div className="dag-fullscreen-panel" role="dialog" aria-label="Final Output, full screen">
+            <div className="dag-fullscreen-header">
+              <span className="dag-fullscreen-title">Final Output</span>
+              <div className="output-fullscreen-actions">
+                <button className="copy-output-btn" onClick={copyOutput}>
+                  {outputCopied ? '✓ Copied' : 'Copy'}
+                </button>
+                <button
+                  className="dag-fullscreen-close"
+                  onClick={() => setIsFullscreen(false)}
+                  title="Close (Esc)"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
 
-        {!finalOutput && runStatus !== 'idle' && (
-          <div className="output-waiting">
-            <div className="spinner" />
-            <p>Agents working on: <em>{goal}</em></p>
+            <div className="output-fullscreen-body">
+              <div className="output-fullscreen-content">
+                <MarkdownView text={finalOutput} />
+              </div>
+            </div>
           </div>
-        )}
-
-        {finalOutput && (
-          <div className="markdown-body">
-            <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
-              components={{
-                code({ node, className, children, ...props }: any) {
-                  const isBlock = className?.startsWith('language-') || String(children).includes('\n')
-                  if (isBlock) {
-                    return <CodeBlock className={className}>{children}</CodeBlock>
-                  }
-                  // Inline code — no copy button
-                  return <code className={className} {...props}>{children}</code>
-                }
-              }}
-            >
-              {finalOutput}
-            </ReactMarkdown>
-          </div>
-        )}
-      </div>
-    </div>
+        </div>
+      )}
+    </>
   )
 }

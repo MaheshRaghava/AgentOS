@@ -386,3 +386,34 @@ body {
   font-size: 13px;
   line-height: 1.6;
 }
+
+/* ── Output Panel Fullscreen ────────────────────────────────────────────
+   It reuses the Task Graph fullscreen overlay, panel, header and close button,
+   so both full screen windows look the same. */
+.output-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.output-fullscreen-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.output-fullscreen-body {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;   /* scrolling here never moves the page behind */
+  padding: 24px 32px 48px;
+}
+
+.output-fullscreen-content {
+  max-width: 900px;               /* keeps long lines easy to read */
+  margin: 0 auto;
+}
+
+.output-fullscreen-body .markdown-body {
+  font-size: 15px;
+}
