@@ -156,6 +156,7 @@ export default function TaskDAG() {
           <ReactFlow
             nodes={nodes}
             edges={edges}
+            colorMode="dark"
             fitView
             fitViewOptions={{ padding: 0.3 }}
             nodesDraggable={true}
@@ -200,6 +201,7 @@ export default function TaskDAG() {
               <ReactFlow
                 nodes={nodes}
                 edges={edges}
+                colorMode="dark"
                 fitView
                 fitViewOptions={{ padding: 0.2 }}
                 nodesDraggable={true}
