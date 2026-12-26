@@ -4,6 +4,7 @@ import GoalInput   from './components/GoalInput'
 import AgentLog    from './components/AgentLog'
 import TaskDAG     from './components/TaskDAG'
 import OutputPanel from './components/OutputPanel'
+import GitHubLink  from './components/GitHubLink'
 import './index.css'
 
 export default function App() {
@@ -14,6 +15,9 @@ export default function App() {
 
   return (
     <div className="app">
+      {/* GitHub button, top-left corner */}
+      <GitHubLink />
+
       {/* Top bar */}
       <header className="app-header">
         <span className="header-logo">Agent<span>OS</span></span>

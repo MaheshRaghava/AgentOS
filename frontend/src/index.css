@@ -437,9 +437,7 @@ body {
   line-height: 1.6;
 }
 
-/* ── Output Panel Fullscreen ──────────────────────────────────────────────────
-   It reuses the Task Graph fullscreen overlay, panel, header and close button,
-   so both full screen windows look the same. */
+/* ── Output panel fullscreen (reuses the graph fullscreen styles) ───── */
 .output-actions {
   display: flex;
   align-items: center;
@@ -520,6 +518,8 @@ body {
   .output-fullscreen-body .markdown-body { font-size: 14px; }
 }
 
+/* ── Cards, background and logo ─────────────────────────────────────── */
+
 body {
   background:
     radial-gradient(900px 500px at 12% -10%, rgba(34, 211, 238, 0.07), transparent 60%),
@@ -587,13 +587,16 @@ body {
   .header-logo::before { width: 26px; height: 26px; }
 }
 
+/* ── Card height and graph controls ─────────────────────────────────── */
+
+/* Desktop: both columns fit the window height */
 @media (min-width: 901px) {
   .app-main { grid-template-rows: minmax(0, 1fr); }
   .col-left, .col-right { min-height: 0; }
   .dag-canvas { min-height: 0; }
 }
 
-/* Graph zoom buttons: dark theme instead of bright white */
+/* Graph zoom buttons: dark theme */
 .react-flow__controls {
   box-shadow: none;
   border: 1px solid var(--border);
@@ -607,9 +610,42 @@ body {
 }
 .react-flow__controls-button:hover { background: var(--surface); }
 .react-flow__controls-button svg { fill: currentColor; }
+
+/* ── Column width: columns shrink instead of overflowing ────────────── */
 .col-left,
 .col-right { min-width: 0; }
 
 @media (min-width: 901px) {
   .app-main { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+}
+
+/* ── GitHub button (top-left corner) ────────────────────────────────── */
+.github-link {
+  position: absolute;
+  top: 14px;
+  left: 16px;
+  z-index: 50;
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  text-decoration: none;
+  transition: border-color .15s, box-shadow .15s, color .15s;
+}
+.github-link:hover {
+  color: #fff;
+  border-color: var(--accent);
+  box-shadow: 0 0 14px rgba(124, 58, 237, 0.35);
+}
+
+/* Small screens: keep the title clear of the button */
+@media (max-width: 600px) {
+  .github-link { top: 10px; left: 10px; width: 34px; height: 34px; }
+  .github-link svg { width: 18px; height: 18px; }
+  .app-header { padding-left: 54px; padding-right: 14px; }
 }
